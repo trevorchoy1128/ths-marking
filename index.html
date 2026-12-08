@@ -82,11 +82,11 @@ summary{cursor:pointer;font-weight:600}
 <div class="keyrow" style="margin-top:8px">
 <label class="note" for="model">型號</label>
 <select id="model">
-<option value="gemini-3.8-flash">gemini-3.8-flash（快、平，建議）</option>
-<option value="gemini-4-argon">gemini-4-argon（較準，較慢較貴）</option>
+<option value="gemini-3.8-flash">gemini-3.8-flash</option>
 <option value="custom">自訂……</option>
 </select>
 <input type="text" id="mcustom" placeholder="輸入型號名稱" hidden style="max-width:240px">
+<button class="btn sec" id="refm" type="button">更新型號清單</button>
 <span class="note" id="kst"></span>
 </div>
 <p class="note" style="margin:8px 0 0">每位使用者用自己的 Key。Key 只會儲存在<b>你這部電腦的瀏覽器</b>，不會上載到網站或 GitHub，只會直接傳送給 Google。到 <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a> 免費申請。請勿在答案中輸入學生全名。</p>
@@ -134,8 +134,9 @@ summary{cursor:pointer;font-weight:600}
 <div><b>欠多元</b><br>不同論點重複同一類例子</div></div></details></div>
 <p class="note">AI 診斷只供教學參考，教師可按課本與考評局準則作最後判斷。</p>
 <footer class="ver">
-<button type="button" id="verbtn" aria-expanded="false">v1.2.0 · 2026-12-08 ▸ 修改紀錄</button>
+<button type="button" id="verbtn" aria-expanded="false">v1.3.0 · 2026-12-08 ▸ 修改紀錄</button>
 <div id="log" hidden>
+<div class="lg"><b>v1.3.0</b><span>2026-12-08</span><ul><li>儲存 Key 後自動讀取「你條 Key 實際可用」的型號，放入選單</li><li>新增「更新型號清單」按鈕</li><li>後備型號不存在或用不到時，自動跳去下一個，不再中斷診斷</li></ul></div>
 <div class="lg"><b>v1.2.0</b><span>2026-12-08</span><ul><li>Google 伺服器繁忙時自動重試 3 次（2／5／10 秒）</li><li>仍然繁忙或額度用完，自動改用選單內其他型號</li><li>錯誤訊息改為中文說明</li></ul></div>
 <div class="lg"><b>v1.1.0</b><span>2026-12-08</span><ul><li>改用 Gemini API 進行診斷</li><li>新增 API Key 輸入欄，Key 只存於使用者自己的瀏覽器</li><li>可選擇型號（預設 gemini-3.8-flash），或自訂型號名稱</li><li>診斷報告逐字即時顯示</li></ul></div>
 <div class="lg"><b>v1.0.0</b><span>—</span><ul><li>首個版本：七大常犯錯誤診斷、課題知識庫、手寫相片上載、複製提示詞</li></ul></div>
@@ -242,20 +243,53 @@ function show(t){
 /* ---------- Gemini API 設定 ---------- */
 const LS={get:k=>{try{return localStorage.getItem(k)||""}catch(e){return ""}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}},del:k=>{try{localStorage.removeItem(k)}catch(e){}}};
 function getModel(){return $("model").value==="custom"?$("mcustom").value.trim():$("model").value}
-function keyStatus(){$("kst").innerHTML=LS.get("gemKey")?'<span class="ok">✓ 已儲存 Key</span>':'<span class="err">未設定 Key</span>'}
+function keyStatus(extra){$("kst").innerHTML=(LS.get("gemKey")?'<span class="ok">✓ 已儲存 Key</span>':'<span class="err">未設定 Key</span>')+(extra?"　"+extra:"")}
+const SKIP=/(tts|image|imagen|embed|aqa|live|audio|native|robotics|computer-use|veo|lyria|banana)/i;
+function verOf(n){const m=n.match(/(\d+(?:\.\d+)?)/);return m?parseFloat(m[1]):0}
+function rank(n){return (/flash/i.test(n)&&!/lite/i.test(n)?0:/flash/i.test(n)?1:2)}
+function fillModels(list){
+  const keep=getModel(),sel=$("model");sel.innerHTML="";
+  list.forEach(m=>{const o=document.createElement("option");o.value=m.id;o.textContent=m.id+(m.id===DEF?"（建議）":"");sel.appendChild(o)});
+  const c=document.createElement("option");c.value="custom";c.textContent="自訂……";sel.appendChild(c);
+  if(keep&&list.some(m=>m.id===keep))sel.value=keep;
+  else if(keep&&$("model").value!=="custom"&&LS.get("gemModel")===keep&&!list.some(m=>m.id===keep)){sel.value="custom";$("mcustom").value=keep}
+  else sel.value=list.some(m=>m.id===DEF)?DEF:(list[0]?list[0].id:"custom");
+  $("mcustom").hidden=sel.value!=="custom";
+}
+const DEF="gemini-3.8-flash";
+async function loadModels(key){
+  if(!key)return;
+  $("kst").innerHTML='<span class="dot"></span>正在讀取你可用的型號……';
+  try{
+    let all=[],tok="";
+    do{const r=await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"+(tok?"&pageToken="+tok:""),{headers:{"x-goog-api-key":key}});
+      if(!r.ok){let m=r.status+"";try{m=(await r.json()).error.message||m}catch(e){}throw new Error(r.status===400||r.status===403?"Key 無效或沒有權限":m)}
+      const j=await r.json();all=all.concat(j.models||[]);tok=j.nextPageToken||""}while(tok);
+    const list=all.filter(m=>(m.supportedGenerationMethods||[]).includes("generateContent")&&/^models\/gemini/.test(m.name)&&!SKIP.test(m.name))
+      .map(m=>({id:m.name.replace(/^models\//,""),name:m.displayName||""}))
+      .sort((x,y)=>rank(x.id)-rank(y.id)||verOf(y.id)-verOf(x.id)||x.id.length-y.id.length);
+    if(!list.length)throw new Error("找不到可用型號");
+    LS.set("gemModels",JSON.stringify(list));fillModels(list);LS.set("gemModel",getModel());
+    keyStatus('<span class="ok">已載入 '+list.length+' 個可用型號</span>');
+  }catch(e){keyStatus('<span class="err">讀取型號失敗：'+esc(e.message)+'</span>')}
+}
 (function initKey(){
   $("key").value=LS.get("gemKey");
+  try{const l=JSON.parse(LS.get("gemModels")||"null");if(l&&l.length)fillModels(l)}catch(e){}
   const m=LS.get("gemModel");
   if(m){if([...$("model").options].some(o=>o.value===m))$("model").value=m;else{$("model").value="custom";$("mcustom").value=m;$("mcustom").hidden=false}}
   keyStatus();
+  if(LS.get("gemKey")&&!LS.get("gemModels"))loadModels(LS.get("gemKey"));
 })();
 $("show").onclick=()=>{const t=$("key").type==="password";$("key").type=t?"text":"password";$("show").textContent=t?"隱藏":"顯示"};
-$("savekey").onclick=()=>{const k=$("key").value.trim();if(!k){$("kst").innerHTML='<span class="err">請先貼上 Key</span>';return}LS.set("gemKey",k);LS.set("gemModel",getModel());keyStatus()};
-$("delkey").onclick=()=>{LS.del("gemKey");$("key").value="";keyStatus()};
+$("savekey").onclick=()=>{const k=$("key").value.trim();if(!k){$("kst").innerHTML='<span class="err">請先貼上 Key</span>';return}LS.set("gemKey",k);LS.set("gemModel",getModel());keyStatus();loadModels(k)};
+$("refm").onclick=()=>{const k=LS.get("gemKey")||$("key").value.trim();if(!k){$("kst").innerHTML='<span class="err">請先貼上 Key</span>';return}loadModels(k)};
+$("delkey").onclick=()=>{LS.del("gemKey");LS.del("gemModels");$("key").value="";keyStatus()};
 $("model").onchange=()=>{$("mcustom").hidden=$("model").value!=="custom";if($("model").value==="custom")$("mcustom").focus();else LS.set("gemModel",getModel())};
 $("mcustom").oninput=()=>LS.set("gemModel",getModel());
 
 function toB64(f){return new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(",")[1]);r.onerror=no;r.readAsDataURL(f)})}
+let lastUsed="";
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const BUSY=s=>s===503||s===500||s===502||s===504;
 async function callModel(model,key,body){
@@ -277,21 +311,26 @@ async function gemini(userText,imgs,onText){
   const parts=[{text:userText}];
   for(const f of imgs)parts.push({inline_data:{mime_type:f.type||"image/jpeg",data:await toB64(f)}});
   const body=JSON.stringify({system_instruction:{parts:[{text:SYS}]},contents:[{role:"user",parts}]});
-  // 先用所選型號（繁忙時重試 3 次），仍失敗就自動改用選單內其他型號
-  const order=[model,...[...$("model").options].map(o=>o.value).filter(v=>v!=="custom"&&v!==model)];
-  let res=null,lastErr=null;
+  // 先用所選型號（繁忙時重試 3 次）；仍失敗就自動改用最多 3 個其他可用型號（各試 1 次）
+  const others=[...$("model").options].map(o=>o.value).filter(v=>v!=="custom"&&v!==model);
+  const order=[model,...others.slice(0,3)];
+  let res=null,lastErr=null,used=model;
   for(const m of order){
-    for(let i=0;i<3&&!res;i++){
-      try{res=await callModel(m,key,body);if(m!==model)$("st").innerHTML='<span class="dot"></span>'+esc(model)+' 繁忙，已自動改用 '+esc(m)+'……'}
+    const tries=m===model?3:1;
+    for(let i=0;i<tries&&!res;i++){
+      try{res=await callModel(m,key,body);used=m}
       catch(e){lastErr=e;
-        if(!BUSY(e.status)&&e.status!==429)throw e;      // Key 錯、型號錯等，重試無用
-        if(e.status===429)break;                          // 額度用完，直接試下一個型號
+        if(e.status===403||(e.status===400&&/Key/.test(e.message)))throw e;   // Key 問題，換型號都無用
+        if(!BUSY(e.status)||i===tries-1)break;                                // 型號不存在／額度用完／已試完 → 下一個型號
         const w=[2,5,10][i];
         $("st").innerHTML='<span class="dot"></span>Google 伺服器繁忙，'+w+' 秒後重試（'+esc(m)+'，第 '+(i+1)+'/3 次）……';
         await sleep(w*1000)}
     }
     if(res)break;
+    if(order.indexOf(m)<order.length-1)$("st").innerHTML='<span class="dot"></span>'+esc(m)+' 暫時用不到，改試其他型號……';
   }
+  lastUsed=used;
+  if(res&&used!==model)$("st").innerHTML='<span class="dot"></span>'+esc(model)+' 暫時用不到，已自動改用 '+esc(used)+'……';
   if(!res)throw new Error((lastErr&&lastErr.message||"連線失敗")+"。所有型號都暫時繁忙，請過幾分鐘再試。");
   const rd=res.body.getReader(),dec=new TextDecoder();let buf="",out="";
   while(true){const{done,value}=await rd.read();if(done)break;
@@ -309,7 +348,7 @@ $("go").onclick=async()=>{
   const prompt="【課題】"+cur[0]+"\n【課題知識庫】"+cur[1]+"\n【題目】"+($("q").value.trim()||"（未提供，請由答案推斷並提醒教師補充）")+"\n【學生答案】"+(a||"（見附圖，請先謄錄）");
   $("go").disabled=true;$("st").innerHTML='<span class="dot"></span>診斷中（'+esc(getModel())+'）……';
   $("res").hidden=false;$("out").textContent="";$("res").scrollIntoView({behavior:"smooth"});
-  try{last=await gemini(prompt,files,show);show(last);$("st").textContent="診斷完成"}
+  try{last=await gemini(prompt,files,show);show(last);$("st").textContent="診斷完成（使用 "+lastUsed+"）"}
   catch(e){$("st").innerHTML='<span class="err">診斷未能完成：'+esc(e&&e.message||"請稍後再試")+'</span>'}
   $("go").disabled=false;
 };
