@@ -57,6 +57,13 @@ summary{cursor:pointer;font-weight:600}
 .keyrow select{font:inherit;padding:9px 10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}
 .ok{color:var(--acc);font-weight:600}
 #keycard a{color:var(--acc)}
+.ver{margin-top:18px;padding-top:10px;border-top:1px solid var(--line);text-align:center}
+#verbtn{border:0;background:none;color:var(--mut);font-size:.8rem;padding:4px 8px}
+#verbtn:hover{color:var(--acc)}
+#log{text-align:left;margin-top:8px;font-size:.84rem}
+.lg{border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin-bottom:8px;background:var(--card)}
+.lg b{color:var(--acc);margin-right:8px}.lg span{color:var(--mut);font-size:.78rem}
+.lg ul{margin:4px 0 0;padding-left:1.2em}
 </style>
 </head>
 <body>
@@ -126,6 +133,14 @@ summary{cursor:pointer;font-weight:600}
 <div><b>欠成效</b><br>欠因果推論與預期效果</div><div><b>欠針對</b><br>萬用建議，未扣緊對象</div>
 <div><b>欠多元</b><br>不同論點重複同一類例子</div></div></details></div>
 <p class="note">AI 診斷只供教學參考，教師可按課本與考評局準則作最後判斷。</p>
+<footer class="ver">
+<button type="button" id="verbtn" aria-expanded="false">v1.2.0 · 2026-12-08 ▸ 修改紀錄</button>
+<div id="log" hidden>
+<div class="lg"><b>v1.2.0</b><span>2026-12-08</span><ul><li>Google 伺服器繁忙時自動重試 3 次（2／5／10 秒）</li><li>仍然繁忙或額度用完，自動改用選單內其他型號</li><li>錯誤訊息改為中文說明</li></ul></div>
+<div class="lg"><b>v1.1.0</b><span>2026-12-08</span><ul><li>改用 Gemini API 進行診斷</li><li>新增 API Key 輸入欄，Key 只存於使用者自己的瀏覽器</li><li>可選擇型號（預設 gemini-3.8-flash），或自訂型號名稱</li><li>診斷報告逐字即時顯示</li></ul></div>
+<div class="lg"><b>v1.0.0</b><span>—</span><ul><li>首個版本：七大常犯錯誤診斷、課題知識庫、手寫相片上載、複製提示詞</li></ul></div>
+</div>
+</footer>
 </div>
 
 <script>
@@ -241,20 +256,43 @@ $("model").onchange=()=>{$("mcustom").hidden=$("model").value!=="custom";if($("m
 $("mcustom").oninput=()=>LS.set("gemModel",getModel());
 
 function toB64(f){return new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(",")[1]);r.onerror=no;r.readAsDataURL(f)})}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const BUSY=s=>s===503||s===500||s===502||s===504;
+async function callModel(model,key,body){
+  const res=await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(model)+":streamGenerateContent?alt=sse",{
+    method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":key},body});
+  if(res.ok)return res;
+  let m=res.status+"";try{m=(await res.json()).error.message||m}catch(e){}
+  if(res.status===400&&/API key/i.test(m))m="API Key 無效，請檢查是否貼錯";
+  else if(res.status===403)m="這條 API Key 沒有權限使用 Gemini API，請檢查 Key";
+  else if(res.status===404)m="找不到型號「"+model+"」，請檢查型號名稱";
+  else if(res.status===429)m="已超出使用額度（"+model+"），請稍後再試或改用其他型號";
+  else if(BUSY(res.status))m="Google 伺服器繁忙（"+model+"）";
+  const e=new Error(m);e.status=res.status;throw e;
+}
 async function gemini(userText,imgs,onText){
   const key=LS.get("gemKey")||$("key").value.trim(),model=getModel();
   if(!key)throw new Error("請先在頂部貼上並儲存你的 Gemini API Key");
   if(!model)throw new Error("請輸入型號名稱");
   const parts=[{text:userText}];
   for(const f of imgs)parts.push({inline_data:{mime_type:f.type||"image/jpeg",data:await toB64(f)}});
-  const res=await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(model)+":streamGenerateContent?alt=sse",{
-    method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":key},
-    body:JSON.stringify({system_instruction:{parts:[{text:SYS}]},contents:[{role:"user",parts}]})});
-  if(!res.ok){let m=res.status+"";try{m=(await res.json()).error.message||m}catch(e){}
-    if(res.status===400&&/API key/i.test(m))m="API Key 無效，請檢查是否貼錯";
-    else if(res.status===404)m="找不到型號「"+model+"」，請檢查型號名稱";
-    else if(res.status===429)m="已超出使用額度，請稍後再試或改用其他型號";
-    throw new Error(m)}
+  const body=JSON.stringify({system_instruction:{parts:[{text:SYS}]},contents:[{role:"user",parts}]});
+  // 先用所選型號（繁忙時重試 3 次），仍失敗就自動改用選單內其他型號
+  const order=[model,...[...$("model").options].map(o=>o.value).filter(v=>v!=="custom"&&v!==model)];
+  let res=null,lastErr=null;
+  for(const m of order){
+    for(let i=0;i<3&&!res;i++){
+      try{res=await callModel(m,key,body);if(m!==model)$("st").innerHTML='<span class="dot"></span>'+esc(model)+' 繁忙，已自動改用 '+esc(m)+'……'}
+      catch(e){lastErr=e;
+        if(!BUSY(e.status)&&e.status!==429)throw e;      // Key 錯、型號錯等，重試無用
+        if(e.status===429)break;                          // 額度用完，直接試下一個型號
+        const w=[2,5,10][i];
+        $("st").innerHTML='<span class="dot"></span>Google 伺服器繁忙，'+w+' 秒後重試（'+esc(m)+'，第 '+(i+1)+'/3 次）……';
+        await sleep(w*1000)}
+    }
+    if(res)break;
+  }
+  if(!res)throw new Error((lastErr&&lastErr.message||"連線失敗")+"。所有型號都暫時繁忙，請過幾分鐘再試。");
   const rd=res.body.getReader(),dec=new TextDecoder();let buf="",out="";
   while(true){const{done,value}=await rd.read();if(done)break;
     buf+=dec.decode(value,{stream:true});const ls=buf.split("\n");buf=ls.pop();
@@ -279,6 +317,7 @@ function mkPrompt(){const a=$("a").value.trim();return SYS+"\n\n【課題】"+cu
 async function cpy(){const p=$("pt");p.select();try{await navigator.clipboard.writeText(p.value);$("st").textContent="已複製提示詞，請貼到 AI 工具"}catch(e){$("st").textContent="請在下方框內手動全選複製"}}
 $("pr").onclick=()=>{if(!$("a").value.trim()&&!files.length){$("st").innerHTML='<span class="err">請先輸入答案或上載相片</span>';return}$("pt").value=mkPrompt();$("pc").hidden=false;$("pc").scrollIntoView({behavior:"smooth"});cpy()};
 $("pc2").onclick=cpy;
+$("verbtn").onclick=()=>{const h=!$("log").hidden;$("log").hidden=h;$("verbtn").setAttribute("aria-expanded",!h);$("verbtn").textContent=$("verbtn").textContent.replace(/[▸▾]/,h?"▸":"▾")};
 $("cp").onclick=async()=>{try{await navigator.clipboard.writeText(last||$("out").innerText);$("cp").textContent="已複製 ✓"}catch(e){$("cp").textContent="請手動選取複製"}setTimeout(()=>$("cp").textContent="複製報告",2000)};
 </script>
 </body>
